@@ -28,6 +28,7 @@ from monai.transforms import (
     Spacingd,
     Orientationd,
     ConcatItemsd,
+    CopyItemsd,
 )
 
 
@@ -43,6 +44,19 @@ def logits2pred(logits, sigmoid=False, dim=1):
         pred = torch.argmax(pred, dim=dim, keepdim=True).to(dtype=torch.uint8)
 
     return pred
+
+
+def pred2seg(pred, sigmoid=False):
+    if pred.shape[0] == 1:
+        return pred[0]
+
+    if not sigmoid:
+        raise ValueError(f"Unexpected multi-channel non-sigmoid prediction shape: {pred.shape}")
+
+    seg = torch.zeros_like(pred[0], dtype=torch.uint8)
+    for channel in range(pred.shape[0]):
+        seg[pred[channel] > 0] = channel + 1
+    return seg
 
 
 @torch.no_grad()
@@ -223,14 +237,17 @@ def main(model_file,
         # make input Transform chain
         main_normalize_mode = config["normalize_mode"]
         intensity_bounds = config["intensity_bounds"]
+        foreground_source_key = "foreground_source"
         if len(keys) == 1:  # only one input image
             ts = [
+                CopyItemsd(keys=keys[0], names=foreground_source_key),
                 ConcatItemsd(keys=keys, name="image", dim=0),
                 EnsureTyped(keys="image", data_type="tensor", dtype=torch.float, allow_missing_keys=True)
             ]
             _add_normalization_transforms(ts, "image", main_normalize_mode, intensity_bounds)
         else:  # multiple input images
             ts = [
+                CopyItemsd(keys=keys[0], names=foreground_source_key),
             ]
 
             extra_modalities = OrderedDict(config['extra_modalities'])
@@ -246,10 +263,10 @@ def main(model_file,
             print('Using orientation_ras')
             # we assume LPS physical coordinate system orientation
             # This code is only tested with NRRD files that use LPS space
-            ts.append(Orientationd(keys="image", axcodes="RAS"))  # reorient #
+            ts.append(Orientationd(keys=["image", foreground_source_key], axcodes="RAS"))  # reorient #
         if config.get("crop_foreground", True):
             print('Using crop_foreground')
-            ts.append(CropForegroundd(keys="image", source_key="image1", margin=10, allow_smaller=True))  # subcrop
+            ts.append(CropForegroundd(keys="image", source_key=foreground_source_key, margin=10, allow_smaller=True))  # subcrop
 
         if config.get("resample_resolution", None) is not None:
             pixdim = list(config["resample_resolution"])
@@ -312,7 +329,7 @@ def main(model_file,
         batch_data["pred"] = convert_to_dst_type(pred, batch_data["image"], dtype=pred.dtype, device=pred.device)[
             0]  # make Meta tensor
         pred = [post_transforms(x)["pred"] for x in decollate_batch(batch_data)]
-        seg = pred[0][0]
+        seg = pred2seg(pred[0], sigmoid=sigmoid)
 
 
     print(f"preds inverted {seg.shape}")
